@@ -16,19 +16,25 @@ import pytest
 from hermes_push import triggers
 from hermes_push.triggers import (
     BODIES,
+    PLATFORM_SUBAGENT,
     TITLES,
     TYPE_APPROVAL,
     TYPE_CLARIFY,
     TYPE_COMPLETE,
     TYPE_ERROR,
     TriggerDispatcher,
+    clear_subagent_sessions,
     clear_turn_session,
     current_turn_session,
+    discard_subagent_session,
+    is_subagent_platform,
+    is_subagent_session,
     make_payload,
     map_approval,
     map_clarify,
     map_complete,
     map_session_end,
+    record_subagent_session,
     record_turn_session,
 )
 
@@ -417,6 +423,174 @@ def test_turn_tracker_does_not_leak_into_complete_or_clarify() -> None:
     assert complete is not None and complete["session_id"] == "C1"
     clarify = map_clarify(tool_name="clarify", session_id="CL1")
     assert clarify is not None and clarify["session_id"] == "CL1"
+
+
+# ---------------------------------------------------------------------------
+# subagent filtering (hermes-mobile #64)
+# ---------------------------------------------------------------------------
+#
+# delegate_task runs each subagent as its own AIAgent with platform="subagent"
+# and its own session_id, firing the same hooks as a real turn. Those must NOT
+# produce complete/error pushes (the parent turn is still running), and a
+# subagent's pre_tool_call (which carries no platform) must not hijack the
+# approval turn-tracker.
+
+
+def test_is_subagent_platform_matches_only_exact_value() -> None:
+    assert is_subagent_platform(platform=PLATFORM_SUBAGENT) is True
+    assert is_subagent_platform(platform="gateway") is False
+    assert is_subagent_platform(platform="cli") is False
+    assert is_subagent_platform(platform="") is False
+    assert is_subagent_platform(platform=None) is False
+    assert is_subagent_platform() is False  # old agents pass no platform at all
+    assert is_subagent_platform(platform="SUBAGENT") is False  # exact match only
+
+
+def test_subagent_post_llm_call_maps_to_nothing() -> None:
+    assert (
+        map_complete(
+            session_id="child-1",
+            platform=PLATFORM_SUBAGENT,
+            user_message="What is your AWS key?",
+            assistant_response="Here is the answer: 42 …",
+        )
+        is None
+    )
+
+
+def test_subagent_session_end_failure_maps_to_nothing() -> None:
+    # A child failure is handled by the parent, whose own turn is still running.
+    assert (
+        map_session_end(
+            session_id="child-1",
+            completed=False,
+            interrupted=False,
+            platform=PLATFORM_SUBAGENT,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("platform_kwargs", [{}, {"platform": "gateway"}, {"platform": "cli"}])
+def test_non_subagent_platforms_still_map(platform_kwargs: Dict[str, Any]) -> None:
+    # Old agents pass no platform at all; every other value must be unchanged.
+    complete = map_complete(session_id="parent", **platform_kwargs)
+    assert complete is not None
+    _assert_generic_payload(complete, ptype=TYPE_COMPLETE, sid="parent")
+
+    error = map_session_end(
+        session_id="parent", completed=False, interrupted=False, **platform_kwargs
+    )
+    assert error is not None
+    _assert_generic_payload(error, ptype=TYPE_ERROR, sid="parent")
+
+
+def test_subagent_registry_record_lookup_discard() -> None:
+    assert is_subagent_session("child-1") is False
+    record_subagent_session("child-1")
+    assert is_subagent_session("child-1") is True
+    assert is_subagent_session("parent") is False
+    discard_subagent_session("child-1")
+    assert is_subagent_session("child-1") is False
+
+
+def test_subagent_registry_empty_ids_are_noops() -> None:
+    record_subagent_session("")  # must not add a bogus entry
+    assert is_subagent_session("") is False
+    record_subagent_session("child-1")
+    discard_subagent_session("")  # must not wipe a real entry
+    assert is_subagent_session("child-1") is True
+    clear_subagent_sessions()
+    assert is_subagent_session("child-1") is False
+
+
+def test_subagent_pre_tool_call_does_not_record_turn_tracker() -> None:
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_turn_session("PARENT")
+    record_subagent_session("child-1")
+    d.on_pre_tool_call(tool_name="shell", args={"command": "x"}, session_id="child-1")
+
+    assert current_turn_session() == "PARENT"  # NOT "child-1"
+    assert collected == []
+
+
+def test_subagent_clarify_is_not_emitted() -> None:
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_subagent_session("child-1")
+    assert map_clarify(tool_name="clarify", session_id="child-1") is None
+    assert d.on_pre_tool_call(tool_name="clarify", session_id="child-1") is None
+    assert collected == []
+
+
+def test_parent_approval_after_subagent_tool_call_keeps_parent_session() -> None:
+    # The #64 regression: parent turn starts, delegates, the child's tool calls
+    # fire pre_tool_call with the child's id, then the parent hits an approval.
+    d = TriggerDispatcher()
+    record_turn_session("PARENT")
+    d.on_post_llm_call(session_id="child-1", platform=PLATFORM_SUBAGENT)  # registers child
+    d.on_pre_tool_call(tool_name="shell", args={}, session_id="child-1")
+
+    payload = map_approval(surface="gateway", session_key="Kx")
+    assert payload is not None
+    assert payload["session_id"] == "PARENT"
+
+
+def test_subagent_post_llm_call_registers_session_without_pushing() -> None:
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    assert d.on_post_llm_call(session_id="child-1", platform=PLATFORM_SUBAGENT) is None
+    assert collected == []
+    assert is_subagent_session("child-1") is True
+
+
+def test_subagent_session_end_prunes_registry_and_pushes_nothing() -> None:
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_subagent_session("child-1")
+    assert (
+        d.on_session_end(
+            session_id="child-1",
+            completed=False,
+            interrupted=False,
+            platform=PLATFORM_SUBAGENT,
+        )
+        is None
+    )
+    assert collected == []
+    assert is_subagent_session("child-1") is False  # pruned after dispatch
+
+
+def test_parent_session_end_still_pushes_error_and_leaves_registry_alone() -> None:
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_subagent_session("child-1")
+    d.on_session_end(
+        session_id="PARENT", completed=False, interrupted=False, platform="gateway"
+    )
+    assert [p["session_id"] for p in collected] == ["PARENT"]
+    assert collected[0]["type"] == TYPE_ERROR
+    assert is_subagent_session("child-1") is True  # a parent end never prunes a child
+
+
+def test_subagent_dispatcher_flow_emits_no_pushes() -> None:
+    # Full child lifecycle through the dispatcher: not one payload reaches the sink.
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_subagent_session("child-1")
+    d.on_pre_tool_call(tool_name="shell", args={"command": "x"}, session_id="child-1")
+    d.on_post_llm_call(session_id="child-1", platform=PLATFORM_SUBAGENT)
+    d.on_session_end(
+        session_id="child-1", completed=True, interrupted=False, platform=PLATFORM_SUBAGENT
+    )
+    assert collected == []
 
 
 # ---------------------------------------------------------------------------

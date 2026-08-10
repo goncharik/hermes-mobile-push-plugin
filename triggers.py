@@ -46,6 +46,38 @@ How the events surface (verified against hermes-agent — see STEP 0 findings)
   the clarify ``question`` / ``choices`` / args. The hook may return a block
   directive, but we are an observer and always return ``None``.
 
+Subagents (delegated tasks) are filtered out
+----------------------------------------------------------------------------
+``delegate_task`` builds each subagent as a full ``AIAgent`` with
+``platform="subagent"`` and its **own** ``session_id``. The child runs the same
+conversation loop, so it fires the same ``pre_llm_call`` / ``post_llm_call`` /
+``on_session_end`` hooks — which would push a "Turn complete" while the parent
+turn the user is actually waiting on is still running (hermes-mobile #64). The
+parent's own client-present / duration gates can't suppress those (no client is
+bound to the child session, and delegated tasks are long).
+
+So this module filters at the mapping layer:
+
+* ``post_llm_call`` / ``on_session_end`` carry ``platform``; a value of exactly
+  ``"subagent"`` (:data:`PLATFORM_SUBAGENT`) maps to ``None`` — no ``complete``
+  and no ``error`` push. A child failure is handled by the parent, whose own
+  turn is still running and whose own end-of-turn event still pushes.
+* ``pre_tool_call`` carries NO ``platform`` of its own, so a subagent's tool
+  calls would overwrite the current-turn tracker with the child's session id and
+  mis-route the next **approval** push to a chat with no approval card. A
+  module-level registry of known subagent session ids
+  (:func:`record_subagent_session` / :func:`is_subagent_session` /
+  :func:`discard_subagent_session`), populated from the hooks that DO carry
+  ``platform``, lets the dispatcher skip both the tracker write and the clarify
+  mapping for those sessions.
+* Approval pushes for subagent commands are deliberately KEPT — they block and
+  need the user — and with the tracker guard they carry the parent chat's id,
+  where the approval card actually appears.
+
+Backward compatibility: only an exact ``platform == "subagent"`` is filtered.
+An event with no ``platform`` kwarg at all (older agents) or any other platform
+value behaves exactly as before — fail open, notify.
+
 This module keeps the *pure* mapping (hook kwargs → payload) separate from any
 I/O so the suite can assert payloads without a running agent.
 """
@@ -55,7 +87,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import threading
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +152,75 @@ def clear_turn_session() -> None:
     """
     _turn_session_var.set("")
     _turn_session_local.session_id = ""
+
+
+# ---------------------------------------------------------------------------
+# Subagent detection + subagent-session registry
+# ---------------------------------------------------------------------------
+#
+# ``delegate_task`` runs each subagent as its own ``AIAgent`` with
+# ``platform="subagent"`` and its own ``session_id`` (see module docstring). The
+# hooks that carry ``platform`` can be filtered directly; ``pre_tool_call``
+# cannot (it has no ``platform``), so we remember which session ids belong to a
+# subagent as soon as a platform-carrying hook identifies one.
+#
+# The set is bounded by the number of concurrently-running children: an id is
+# recorded at the child's turn start (or any later subagent-platform event) and
+# discarded at that child's ``on_session_end``.
+
+# The exact ``platform`` value hermes-agent gives a delegated subagent. Only this
+# value is filtered — anything else (including a missing kwarg) fails open.
+PLATFORM_SUBAGENT = "subagent"
+
+_subagent_sessions: Set[str] = set()
+_subagent_sessions_lock = threading.Lock()
+
+
+def is_subagent_platform(**kwargs: Any) -> bool:
+    """True when a hook's ``platform`` kwarg is exactly ``"subagent"``.
+
+    Missing / empty / any other platform → ``False`` (fail open, so older agents
+    that pass no ``platform`` behave exactly as before).
+    """
+    return str(kwargs.get("platform") or "") == PLATFORM_SUBAGENT
+
+
+def _is_subagent_platform(kwargs: Dict[str, Any]) -> bool:
+    """Dict-taking form of :func:`is_subagent_platform` (internal helper)."""
+    return str(kwargs.get("platform") or "") == PLATFORM_SUBAGENT
+
+
+def record_subagent_session(session_id: str) -> None:
+    """Remember ``session_id`` as belonging to a delegated subagent.
+
+    No-op on an empty id (matches :func:`record_turn_session`).
+    """
+    if not session_id:
+        return
+    with _subagent_sessions_lock:
+        _subagent_sessions.add(str(session_id))
+
+
+def is_subagent_session(session_id: str) -> bool:
+    """True when ``session_id`` was recorded as a subagent session. Empty → False."""
+    if not session_id:
+        return False
+    with _subagent_sessions_lock:
+        return str(session_id) in _subagent_sessions
+
+
+def discard_subagent_session(session_id: str) -> None:
+    """Forget a subagent session id (called at that child's ``on_session_end``)."""
+    if not session_id:
+        return
+    with _subagent_sessions_lock:
+        _subagent_sessions.discard(str(session_id))
+
+
+def clear_subagent_sessions() -> None:
+    """Drop the whole registry (test hygiene; never needed in production)."""
+    with _subagent_sessions_lock:
+        _subagent_sessions.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +373,14 @@ def map_complete(**kwargs: Any) -> Optional[Dict[str, str]]:
     Fired once per successful turn (CLI + gateway). Reads ONLY ``session_id`` —
     NEVER ``user_message`` / ``assistant_response`` / ``conversation_history``
     (privacy rule). Returns ``None`` if no session id is available.
+
+    Delegated **subagent** turns (``platform == "subagent"``) map to ``None``:
+    the parent turn the user is waiting on is still running, so a child's
+    completion is noise (hermes-mobile #64). Checked first — it is the cheapest
+    gate and keeps the payload away from the policy entirely.
     """
+    if _is_subagent_platform(kwargs):
+        return None
     session_id = _hook_session_id(kwargs)
     if not session_id:
         return None
@@ -290,11 +398,18 @@ def map_clarify(**kwargs: Any) -> Optional[Dict[str, str]]:
     Reads ONLY ``session_id`` — NEVER the clarify ``question`` / ``choices`` /
     ``args`` (privacy rule). Returns ``None`` for any non-clarify tool or when no
     session id is available.
+
+    ``pre_tool_call`` carries no ``platform``, so a delegated subagent is
+    detected via the session registry (:func:`is_subagent_session`) instead.
+    Subagents are built with ``clarify_callback=None`` so a subagent clarify
+    should be impossible — the skip is belt-and-braces.
     """
     if str(kwargs.get("tool_name") or "") != _CLARIFY_TOOL_NAME:
         return None
     session_id = _hook_session_id(kwargs)
     if not session_id:
+        return None
+    if is_subagent_session(session_id):
         return None
     return make_payload(TYPE_CLARIFY, session_id)
 
@@ -310,7 +425,13 @@ def map_session_end(**kwargs: Any) -> Optional[Dict[str, str]]:
     * interrupted → user-initiated stop; never notify.
 
     Reads only ``completed`` / ``interrupted`` / ``session_id`` — never content.
+
+    Delegated **subagent** sessions (``platform == "subagent"``) map to ``None``:
+    a child's failure is handled by the parent, whose own turn is still running
+    and whose own ``on_session_end`` still pushes if it genuinely fails.
     """
+    if _is_subagent_platform(kwargs):
+        return None
     completed = bool(kwargs.get("completed"))
     interrupted = bool(kwargs.get("interrupted"))
     if completed or interrupted:
@@ -375,9 +496,15 @@ class TriggerDispatcher:
 
         Also records the turn's real ``session_id`` for the current-turn tracker
         so a following ``pre_approval_request`` (which lacks a usable id) can
-        correlate to the right chat. This runs for EVERY tool, not just clarify.
+        correlate to the right chat. This runs for EVERY tool, not just clarify —
+        EXCEPT for a known subagent session: ``pre_tool_call`` has no
+        ``platform``, so a delegated child's tool calls would otherwise overwrite
+        the tracker with the child's id and mis-route the parent's approval push
+        to a chat with no approval card (hermes-mobile #64).
         """
-        record_turn_session(str(kwargs.get("session_id") or ""))
+        session_id = str(kwargs.get("session_id") or "")
+        if not is_subagent_session(session_id):
+            record_turn_session(session_id)
         self._emit_payload(map_clarify(**kwargs))
         return None
 
@@ -388,7 +515,14 @@ class TriggerDispatcher:
 
         Maps a successful turn to a generic ``complete`` payload and feeds the
         sink. Reads only ``session_id`` — never the message content kwargs.
+
+        A delegated **subagent** turn produces no payload (see
+        :func:`map_complete`); its session id is recorded in the subagent
+        registry first, so even a child whose ``pre_llm_call`` we missed still
+        self-identifies in time to keep the approval turn-tracker clean.
         """
+        if _is_subagent_platform(kwargs):
+            record_subagent_session(_hook_session_id(kwargs))
         self._emit_payload(map_complete(**kwargs))
         return None
 
@@ -400,6 +534,17 @@ class TriggerDispatcher:
         Maps a genuine turn failure to an ``error`` payload and feeds the sink
         (success / interrupt produce nothing). The plugin separately clears the
         policy's turn-start anchor here (see ``__init__``).
+
+        A delegated **subagent** session produces no payload (see
+        :func:`map_session_end`) and is pruned from the subagent registry
+        afterwards — the child is over, so the set stays bounded by the children
+        actually running.
         """
+        is_subagent = _is_subagent_platform(kwargs)
+        session_id = _hook_session_id(kwargs)
+        if is_subagent:
+            record_subagent_session(session_id)
         self._emit_payload(map_session_end(**kwargs))
+        if is_subagent:
+            discard_subagent_session(session_id)
         return None
