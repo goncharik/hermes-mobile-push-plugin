@@ -30,6 +30,36 @@ The turn-complete **duration gate** is anchored by the `pre_llm_call` hook
 each other and with the approval hook's `session_key` and `pre_tool_call`'s
 `session_id`.
 
+### Subagents (delegated tasks) never push
+
+`delegate_task` runs each subagent as its own `AIAgent` with
+`platform="subagent"` and its **own** `session_id`, firing this same hook set
+while the parent turn the user is actually waiting on is still running. Left
+alone that means a "Turn complete" push every time a delegated task finishes
+(hermes-mobile #64) — the parent's client-present gate can't suppress it (no
+client is bound to the child session) and the >10s duration gate passes because
+delegated tasks are long. So the plugin filters children out:
+
+| Hook | Carries `platform`? | Subagent behaviour |
+|---|---|---|
+| `pre_llm_call` | yes | Child id filed in the subagent-session registry, then return — no turn-start anchor, no turn-tracker write. |
+| `post_llm_call` | yes | Maps to **no** `complete` push. |
+| `on_session_end` | yes | Maps to **no** `error` push (a child failure is the parent's to handle); prunes the registry entry; skips the parent's anchor/tracker teardown. |
+| `pre_tool_call` | **no** | Recognized via the registry: skips the turn-tracker write and the clarify mapping. |
+| `pre_approval_request` | **no** | **Still pushes** — an approval blocks and needs the user. Thanks to the tracker guard it carries the *parent* chat's id, where the approval card appears. |
+
+Because `pre_tool_call` and `pre_approval_request` carry no `platform` of their
+own, the plugin keeps a small lock-guarded registry of session ids it has seen
+identified as subagents. Entries are added by whichever platform-carrying hook
+sees the child first and discarded at that child's `on_session_end`, so the set
+stays bounded by the children actually running. All four mappers agree on the
+verdict — an id already in the registry is filtered even if a later event omits
+`platform`.
+
+**Backward compatible:** only an exact `platform == "subagent"` is filtered. An
+event with no `platform` kwarg (older agents) or any other platform value
+behaves byte-identically to before — fail open, notify.
+
 > **Privacy:** the hooks pass message content (`user_message`,
 > `assistant_response`, `conversation_history`) and tool args (the clarify
 > `question` / `choices`) — the plugin reads ONLY `session_id` from them. No
@@ -158,7 +188,8 @@ trigger→payload mappers (the `pre_approval_request` / `pre_tool_call` /
 capability, HTTP-410 prune). Plus a `POST /api/plugins/hermes-push/test` route that fans a
 sample push through the real pipeline (backs the iOS Settings "Send test
 notification"). All four triggers — approval / turn-complete / error / clarify —
-are supported.
+are supported, with delegated-subagent events filtered out (see
+[Subagents](#subagents-delegated-tasks-never-push)).
 
 ## Configuration
 
