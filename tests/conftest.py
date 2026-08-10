@@ -41,15 +41,15 @@ if _PKG not in sys.modules:
 def _reset_turn_session_tracker():
     """Clear the process-global trigger state around every test.
 
-    The current-turn tracker (contextvar + thread-local) and the subagent-session
+    The current-turn tracker (contextvar + thread-local) and the internal-session
     registry are both module-level, so a value recorded by one test's
     ``pre_llm_call`` / ``pre_tool_call`` must not leak into another test's
-    approval-mapping or subagent-filtering assertions.
+    approval-mapping or fork-filtering assertions.
     """
     from hermes_push import triggers
 
     triggers.clear_turn_session()
-    triggers.clear_subagent_sessions()
+    triggers.clear_internal_sessions()
     yield
     triggers.clear_turn_session()
-    triggers.clear_subagent_sessions()
+    triggers.clear_internal_sessions()

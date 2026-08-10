@@ -46,45 +46,108 @@ How the events surface (verified against hermes-agent — see STEP 0 findings)
   the clarify ``question`` / ``choices`` / args. The hook may return a block
   directive, but we are an observer and always return ``None``.
 
-Subagents (delegated tasks) are filtered out
+Internal agent forks (delegated subagents, the curator) are filtered out
 ----------------------------------------------------------------------------
 ``delegate_task`` builds each subagent as a full ``AIAgent`` with
-``platform="subagent"`` and its **own** ``session_id``. The child runs the same
-conversation loop, so it fires the same ``pre_llm_call`` / ``post_llm_call`` /
-``on_session_end`` hooks — which would push a "Turn complete" while the parent
-turn the user is actually waiting on is still running (hermes-mobile #64). The
-parent's own client-present / duration gates can't suppress those (no client is
-bound to the child session, and delegated tasks are long).
+``platform="subagent"`` and its **own** ``session_id``, so it fires this same
+hook set while the parent turn the user is actually waiting on is still running
+(hermes-mobile #64) — and the parent's client-present / duration gates cannot
+suppress that (no client is bound to the child session, and delegated tasks are
+long). ``agent/curator.py`` forks the same way with ``platform="curator"``, onto
+a session the iOS app has no list row for at all. The deny-list itself, the
+old-agent fail-open rule and the precondition for widening it are stated ONCE,
+above :data:`INTERNAL_PLATFORMS`.
 
-So this module filters at the mapping layer:
+Two signals, one verdict:
 
-* ``post_llm_call`` / ``on_session_end`` carry ``platform``; a value of exactly
-  ``"subagent"`` (:data:`PLATFORM_SUBAGENT`) maps to ``None`` — no ``complete``
-  and no ``error`` push. A child failure is handled by the parent, whose own
-  turn is still running and whose own end-of-turn event still pushes.
-* ``pre_tool_call`` carries NO ``platform`` of its own, so a subagent's tool
-  calls would overwrite the current-turn tracker with the child's session id and
-  mis-route the next **approval** push to a chat with no approval card. A
-  module-level registry of known subagent session ids
-  (:func:`record_subagent_session` / :func:`is_subagent_session` /
-  :func:`discard_subagent_session`), populated from the hooks that DO carry
-  ``platform``, lets the dispatcher skip both the tracker write and the clarify
-  mapping for those sessions.
-* All four mappers therefore agree on what a child is: ``map_complete`` and
-  ``map_session_end`` consult the registry as well as ``platform``, so an id the
-  plugin has already identified as a child cannot push a ``complete`` / ``error``
-  through a later event that happens to omit ``platform`` — the same verdict
-  ``__init__._on_session_end`` uses to skip the parent's teardown.
-* Approval pushes for subagent commands are deliberately KEPT — they block and
-  need the user — and with the tracker guard they carry the parent chat's id,
-  where the approval card actually appears.
+* ``platform`` — carried by ``pre_llm_call`` / ``post_llm_call`` /
+  ``on_session_end``; read directly by :func:`map_complete` and
+  :func:`map_session_end` (the only mappers whose hook carries one).
+* the internal-session **registry** (:func:`record_internal_session` /
+  :func:`is_internal_session` / :func:`discard_internal_session`), filed from the
+  hooks that DO carry ``platform``. It is the ONLY signal on ``pre_tool_call``,
+  which carries none — so :func:`map_clarify` and the dispatcher's turn-tracker
+  guard read it — and it is what stops an id the plugin has already identified as
+  a fork from pushing through a later event that omits ``platform``.
 
-Backward compatibility: only an exact ``platform == "subagent"`` is filtered.
-An event with no ``platform`` kwarg at all (older agents) or any other platform
-value behaves exactly as before — fail open, notify.
+``__init__._on_session_end`` decides whether to skip the parent's teardown from
+those same two signals, so the mappers and it must stay in lockstep: when they
+disagreed, an end that omitted ``platform`` pushed a child's error while the
+plugin simultaneously treated that very event as a child's and leaked the
+registry entry. Against today's hermes-agent all three platform-carrying hooks
+read the same ``getattr(agent, "platform", None) or ""``, so the registry arm is
+defence against hook-kwarg drift — which ``pre_tool_call`` proves is a real
+shape. It costs one dict lookup; **if you ever remove it, remove
+``__init__._on_session_end``'s registry arm in the same commit** or the two
+verdicts disagree again.
 
-This module keeps the *pure* mapping (hook kwargs → payload) separate from any
-I/O so the suite can assert payloads without a running agent.
+:func:`map_approval` is the deliberate exception — it never filters. An approval
+blocks and needs the user regardless of who raised it.
+
+Every drop is logged at DEBUG (:func:`_log_fork_suppression`, session id only —
+never content), so "my pushes stopped" is diagnosable from agent.log.
+
+Threading (measured against hermes-agent — read before trusting a guard)
+----------------------------------------------------------------------------
+A delegated child's whole ``run_conversation`` runs inside a
+``DaemonThreadPoolExecutor`` worker: ``_run_single_child``
+(``tools/delegate_tool.py``) builds a FRESH one-worker executor per child and
+submits exactly one ``run_conversation`` into it, so it can enforce the child
+timeout. The batch path's outer pool (whose workers ARE reused) only ever runs
+``_run_single_child`` itself — the hooks fire one level down, on that inner
+executor's own thread. So every hook a child fires runs on a DIFFERENT thread
+from the parent's, and on a thread no other child has used:
+
+* The **registry works** across that boundary (it is process-global), which is
+  what makes the ``platform``-less ``pre_tool_call`` filterable at all.
+* The **turn tracker is per-thread** (``ContextVar`` + ``threading.local``), so a
+  child physically CANNOT overwrite the parent's entry: a worker thread starts
+  with a fresh context and its own thread-local. The tracker guard in
+  :meth:`TriggerDispatcher.on_pre_tool_call` and the teardown skip in
+  ``__init__._on_session_end`` are therefore defence-in-depth for a host that
+  runs a fork inline — NOT the mechanism keeping the parent's approval
+  correlation intact today.
+* Consequently an approval raised *inside* a child **never reads the parent
+  chat's id**; it falls back to ``session_id`` / ``session_key``. Do not claim
+  otherwise. Against the agent as it stands today the tracker it reads is simply
+  EMPTY (fresh executor ⇒ fresh thread ⇒ fresh thread-local). The plugin does not
+  control the agent's threading, so the guarantee is stated as the weaker
+  "empty, or another FORK's id — never the parent's": were a host ever to run
+  two children on one reused worker, the first child's cold-registry
+  ``pre_tool_call`` (one that beat its own ``pre_llm_call``) would leave its id
+  in that thread-local, and ``__init__._on_session_end`` skips a fork's teardown,
+  so the second child would read a stale SIBLING's id. That shape is
+  characterised — NOT observed in production — by
+  ``test_reused_pool_worker_may_hold_a_stale_sibling_id_never_the_parent``, which
+  asserts the invariant survives it. Both ids are forks the app has no row for,
+  so the user-visible outcome is identical either way; the load-bearing half is
+  "never the parent's".
+  In practice a child's dangerous command is answered by the non-interactive
+  callback installed into the worker thread — ``_subagent_auto_deny`` /
+  ``_subagent_auto_approve`` — and fires with ``surface="cli"``, which
+  :func:`map_approval` skips anyway.
+
+Known gap — NOT fixed here (needs a hermes-agent change)
+----------------------------------------------------------------------------
+``agent/background_review.py`` forks a review ``AIAgent`` that INHERITS the
+parent's ``platform`` and pins ``session_id`` to the parent's, then runs a full
+``run_conversation`` on a daemon thread every few turns. At the hook boundary it
+is indistinguishable from a real turn, so no platform/session filter can suppress
+it: it still produces a second "Turn complete" push for the user's own session
+~30s-2min after the real one, and its ``pre_llm_call`` / ``on_session_end`` still
+reset and clear the parent's duration anchor. That is a second root cause behind
+hermes-mobile #64. The upstream ask must be a signal the registry never consumes
+(a ``fork=True`` / ``is_fork`` hook kwarg, or its own ``session_id``) and **not
+merely a distinct ``platform``** — see the precondition above
+:data:`INTERNAL_PLATFORMS` for why that would make things strictly worse.
+
+This module keeps the mapping (hook kwargs → payload) separate from all I/O so
+the suite can assert payloads without a running agent. The mappers are
+**I/O-free but no longer pure**: :func:`map_complete`, :func:`map_session_end`
+and :func:`map_clarify` read the process-global fork registry above, so a test
+that exercises them must control it (the suite's autouse fixture drains it via
+:func:`clear_internal_sessions`). Only :func:`map_approval` is a function of its kwargs
+alone — modulo the per-thread turn tracker it falls back through.
 """
 
 from __future__ import annotations
@@ -92,7 +155,8 @@ from __future__ import annotations
 import contextvars
 import logging
 import threading
-from typing import Any, Callable, Dict, Optional, Set
+from collections import OrderedDict
+from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -160,72 +224,135 @@ def clear_turn_session() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Subagent detection + subagent-session registry
+# Internal-fork detection + internal-session registry
 # ---------------------------------------------------------------------------
 #
-# ``delegate_task`` runs each subagent as its own ``AIAgent`` with
-# ``platform="subagent"`` and its own ``session_id`` (see module docstring). The
-# hooks that carry ``platform`` can be filtered directly; ``pre_tool_call``
-# cannot (it has no ``platform``), so we remember which session ids belong to a
-# subagent as soon as a platform-carrying hook identifies one.
+# Why a registry at all, and why process-global: module docstring, fork +
+# Threading sections. In short — ``pre_tool_call`` carries no ``platform``, and a
+# child's hooks fire on a worker thread, so a per-thread store would be invisible
+# exactly when it matters.
 #
-# The set is bounded by the number of concurrently-running children: an id is
-# recorded at the child's turn start (or any later subagent-platform event) and
-# discarded at that child's ``on_session_end``.
+# It is HARD-bounded at ``_INTERNAL_SESSIONS_MAX`` with FIFO eviction rather than
+# merely "bounded by the children actually running": ``on_session_end`` is NOT
+# guaranteed to fire for every child (hermes-agent has early returns that never
+# reach ``finalize_turn``, and ``delegate_task`` abandons a timed-out child's
+# worker thread), so the prune path alone cannot bound the registry. Eviction is
+# safe — session ids are ``timestamp_uuid`` and never reused, so the worst case
+# of dropping the oldest entry is that a very old, still-running fork's
+# ``platform``-less ``pre_tool_call`` stops being recognised, which is exactly
+# the pre-registry behaviour.
 
-# The exact ``platform`` value hermes-agent gives a delegated subagent. Only this
-# value is filtered — anything else (including a missing kwarg) fails open.
+# ``platform`` values that identify an INTERNAL agent fork — never a user-facing
+# client. Only these exact values are filtered; anything else (including a
+# missing kwarg) fails open, so older agents behave byte-identically to before.
+#
+#   * "subagent" — ``tools/delegate_tool.py`` (``delegate_task`` children).
+#   * "curator"  — ``agent/curator.py`` (the skill-library curation fork). It
+#     gets its OWN ``session_id``, so its "Turn complete" would push a session
+#     the app has no row for and tapping it would strand the user in a spurious
+#     empty chat.
+#
+# PRECONDITION — read before adding a value here. A platform may join this
+# deny-list ONLY if that fork carries its OWN ``session_id``, never the
+# parent's. ``__init__._on_pre_llm_call`` files an internal-platform event's
+# session id into the registry below, and the three pushing mappers suppress
+# ANY event whose id is registered — so a fork that shares the parent's id
+# would register the PARENT, silently suppressing the user's own ``complete`` /
+# ``error`` pushes for the whole fork run, and until FIFO eviction if that
+# fork's ``on_session_end`` never fires (best-effort upstream). That turns "one
+# spurious extra push" into "no pushes at all" — a strictly worse failure than
+# the one being fixed. ``agent/background_review.py`` is exactly that shape (it
+# pins ``review_agent.session_id = agent.session_id``), which is why the
+# upstream ask for it is a fork signal that does NOT feed the registry — a
+# ``fork=True`` / ``is_fork`` hook kwarg, or its own session id — and NOT merely
+# a distinct ``platform``. The consequence is characterised (with the widening
+# monkeypatched in, so it stays green if you really add one) by
+# ``test_a_fork_sharing_the_parent_session_id_would_suppress_the_parent``; the
+# assertion that actually FAILS on a widening is
+# ``test_internal_platforms_is_the_single_deny_list``.
 PLATFORM_SUBAGENT = "subagent"
+PLATFORM_CURATOR = "curator"
+INTERNAL_PLATFORMS = frozenset({PLATFORM_SUBAGENT, PLATFORM_CURATOR})
 
-_subagent_sessions: Set[str] = set()
-_subagent_sessions_lock = threading.Lock()
+# Registry cap — an order of magnitude above any realistic concurrent fan-out
+# (``delegation.max_children``), so eviction only ever bites entries the prune
+# path has already leaked.
+_INTERNAL_SESSIONS_MAX = 256
+
+# An insertion-ordered set (the values are unused) so the cap can evict FIFO.
+_internal_sessions: "OrderedDict[str, None]" = OrderedDict()
+_internal_sessions_lock = threading.Lock()
 
 
-def is_subagent_platform(**kwargs: Any) -> bool:
-    """True when a hook's ``platform`` kwarg is exactly ``"subagent"``.
+def _is_internal_platform(kwargs: Dict[str, Any]) -> bool:
+    """True when a hook's ``platform`` kwarg names an internal agent fork.
 
-    Missing / empty / any other platform → ``False`` (fail open, so older agents
-    that pass no ``platform`` behave exactly as before).
+    Exact match against :data:`INTERNAL_PLATFORMS`, on a ``str`` **only**.
+    Missing / empty / any other platform / any non-``str`` value → ``False``:
+    fail open, so older agents that pass no ``platform`` behave exactly as
+    before and a genuinely new *client* platform still pushes.
+
+    The ``isinstance`` gate is the fail-open rule taken literally: an object is
+    never coerced with ``str()`` first, so a future host passing something whose
+    ``__str__`` happens to render ``"subagent"`` cannot silently suppress its
+    pushes. A ``str`` subclass (e.g. a ``StrEnum`` member whose *value* is
+    ``"subagent"``) does still match — that is a genuine fork, not a coincidence.
     """
-    return str(kwargs.get("platform") or "") == PLATFORM_SUBAGENT
+    platform = kwargs.get("platform")
+    if not isinstance(platform, str):
+        return False
+    return platform in INTERNAL_PLATFORMS
 
 
-def _is_subagent_platform(kwargs: Dict[str, Any]) -> bool:
-    """Dict-taking form of :func:`is_subagent_platform` (internal helper)."""
-    return str(kwargs.get("platform") or "") == PLATFORM_SUBAGENT
+def is_internal_platform(**kwargs: Any) -> bool:
+    """Kwargs-taking form of :func:`_is_internal_platform` (one shared body)."""
+    return _is_internal_platform(kwargs)
 
 
-def record_subagent_session(session_id: str) -> None:
-    """Remember ``session_id`` as belonging to a delegated subagent.
+def record_internal_session(session_id: str) -> None:
+    """Remember ``session_id`` as belonging to an internal agent fork.
 
-    No-op on an empty id (matches :func:`record_turn_session`).
+    No-op on an empty id (matches :func:`record_turn_session`). Re-recording an
+    id refreshes its position; the oldest entry is evicted past
+    ``_INTERNAL_SESSIONS_MAX`` so the registry can never grow without bound.
+
+    CALLER PRECONDITION: only ever pass a fork's OWN session id, never the
+    parent's — see the precondition above :data:`INTERNAL_PLATFORMS` for what
+    registering a parent silently costs.
     """
     if not session_id:
         return
-    with _subagent_sessions_lock:
-        _subagent_sessions.add(str(session_id))
+    sid = str(session_id)
+    with _internal_sessions_lock:
+        _internal_sessions.pop(sid, None)
+        _internal_sessions[sid] = None
+        while len(_internal_sessions) > _INTERNAL_SESSIONS_MAX:
+            _internal_sessions.popitem(last=False)
+    # Logged (id only, never content) so a "pushes stopped" report shows which
+    # ids the plugin decided were forks — the deny-list can register a PARENT.
+    logger.debug("hermes-push: internal fork session registered (session_id=%s)", sid)
 
 
-def is_subagent_session(session_id: str) -> bool:
-    """True when ``session_id`` was recorded as a subagent session. Empty → False."""
+def is_internal_session(session_id: str) -> bool:
+    """True when ``session_id`` was recorded as an internal fork. Empty → False."""
     if not session_id:
         return False
-    with _subagent_sessions_lock:
-        return str(session_id) in _subagent_sessions
+    with _internal_sessions_lock:
+        return str(session_id) in _internal_sessions
 
 
-def discard_subagent_session(session_id: str) -> None:
-    """Forget a subagent session id (called at that child's ``on_session_end``)."""
+def discard_internal_session(session_id: str) -> None:
+    """Forget an internal session id (called at that fork's ``on_session_end``)."""
     if not session_id:
         return
-    with _subagent_sessions_lock:
-        _subagent_sessions.discard(str(session_id))
+    with _internal_sessions_lock:
+        _internal_sessions.pop(str(session_id), None)
 
 
-def clear_subagent_sessions() -> None:
+def clear_internal_sessions() -> None:
     """Drop the whole registry (test hygiene; never needed in production)."""
-    with _subagent_sessions_lock:
-        _subagent_sessions.clear()
+    with _internal_sessions_lock:
+        _internal_sessions.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -350,9 +477,55 @@ def _hook_session_id(kwargs: Dict[str, Any]) -> str:
     return str(sid)
 
 
+def hook_session_id(**kwargs: Any) -> str:
+    """Kwargs-taking form of :func:`_hook_session_id` (one shared body).
+
+    Public so ``__init__``'s hook handlers resolve an event's session id through
+    the very helper the mappers use, rather than re-deriving it — the two must
+    never disagree about which session an event belongs to (they now share the
+    fork verdict, which is keyed on that id).
+    """
+    return _hook_session_id(kwargs)
+
+
 # ---------------------------------------------------------------------------
 # Mappers (hook kwargs → payload, or None to skip)
 # ---------------------------------------------------------------------------
+
+
+def _log_fork_suppression(event: str, session_id: str, signal: str) -> None:
+    """DEBUG-log a push dropped because its session belongs to an internal fork.
+
+    Every other decision in the plugin logs its verdict (``_approval_session_id``
+    its id source, ``__init__._pipeline`` every policy suppression); this is what
+    makes a "my pushes stopped" report diagnosable from agent.log — including the
+    failure mode where a deny-listed fork sharing the parent's id suppresses the
+    PARENT (see the precondition on :data:`INTERNAL_PLATFORMS`). Logs the
+    non-secret session id only, never content (privacy rule).
+    """
+    logger.debug(
+        "hermes-push: suppressed %s for internal fork (session_id=%s, signal=%s)",
+        event,
+        session_id,
+        signal,
+    )
+
+
+def _pushable_session_id(event: str, kwargs: Dict[str, Any]) -> Optional[str]:
+    """Shared tail of the three pushing mappers: the id to push for, or ``None``.
+
+    ``None`` when the hook carries no usable session id, or when that id is a
+    known internal fork — the registry signal, which is :func:`map_clarify`'s
+    ONLY one and which keeps every mapper's verdict in lockstep with
+    ``__init__._on_session_end``'s (module docstring, fork section).
+    """
+    session_id = _hook_session_id(kwargs)
+    if not session_id:
+        return None
+    if is_internal_session(session_id):
+        _log_fork_suppression(event, session_id, "registry")
+        return None
+    return session_id
 
 
 def map_approval(**kwargs: Any) -> Optional[Dict[str, str]]:
@@ -360,6 +533,14 @@ def map_approval(**kwargs: Any) -> Optional[Dict[str, str]]:
 
     Skips CLI-only approvals (``surface != "gateway"``) — those are handled at
     the terminal and need no push. Returns ``None`` when skipped.
+
+    Deliberately does NOT filter internal-fork sessions, unlike the three other
+    mappers: an approval BLOCKS and needs the user regardless of who raised it.
+    Do not "complete the pattern" with an :func:`is_internal_session` check here
+    (hermes-mobile #64). It does NOT promise the parent chat's id either — the
+    tracker only correlates approvals raised on the same thread as the turn that
+    recorded it; see the module docstring's Threading note for what a
+    child-raised approval actually resolves to.
     """
     surface = str(kwargs.get("surface") or "")
     if surface not in _REMOTE_APPROVAL_SURFACES:
@@ -379,20 +560,16 @@ def map_complete(**kwargs: Any) -> Optional[Dict[str, str]]:
     NEVER ``user_message`` / ``assistant_response`` / ``conversation_history``
     (privacy rule). Returns ``None`` if no session id is available.
 
-    Delegated **subagent** turns (``platform == "subagent"``) map to ``None``:
-    the parent turn the user is waiting on is still running, so a child's
-    completion is noise (hermes-mobile #64). Checked first — it is the cheapest
-    gate and keeps the payload away from the policy entirely. A session id
-    already known to be a child (:func:`is_subagent_session`) is filtered too,
-    so an event that omits ``platform`` cannot slip a child's "Turn complete"
-    past a registry that has already identified it.
+    An internal fork maps to ``None`` (module docstring, fork section): the
+    ``platform`` gate first — the cheapest one, and it keeps the payload away
+    from the policy entirely — then the registry, via
+    :func:`_pushable_session_id`.
     """
-    if _is_subagent_platform(kwargs):
+    if _is_internal_platform(kwargs):
+        _log_fork_suppression(TYPE_COMPLETE, _hook_session_id(kwargs), "platform")
         return None
-    session_id = _hook_session_id(kwargs)
-    if not session_id:
-        return None
-    if is_subagent_session(session_id):
+    session_id = _pushable_session_id(TYPE_COMPLETE, kwargs)
+    if session_id is None:
         return None
     return make_payload(TYPE_COMPLETE, session_id)
 
@@ -409,17 +586,15 @@ def map_clarify(**kwargs: Any) -> Optional[Dict[str, str]]:
     ``args`` (privacy rule). Returns ``None`` for any non-clarify tool or when no
     session id is available.
 
-    ``pre_tool_call`` carries no ``platform``, so a delegated subagent is
-    detected via the session registry (:func:`is_subagent_session`) instead.
-    Subagents are built with ``clarify_callback=None`` so a subagent clarify
-    should be impossible — the skip is belt-and-braces.
+    ``pre_tool_call`` carries no ``platform``, so the registry (via
+    :func:`_pushable_session_id`) is this mapper's ONLY fork signal. Subagents
+    are built with ``clarify_callback=None`` so a fork clarify should be
+    impossible — the skip is belt-and-braces.
     """
     if str(kwargs.get("tool_name") or "") != _CLARIFY_TOOL_NAME:
         return None
-    session_id = _hook_session_id(kwargs)
-    if not session_id:
-        return None
-    if is_subagent_session(session_id):
+    session_id = _pushable_session_id(TYPE_CLARIFY, kwargs)
+    if session_id is None:
         return None
     return make_payload(TYPE_CLARIFY, session_id)
 
@@ -436,25 +611,24 @@ def map_session_end(**kwargs: Any) -> Optional[Dict[str, str]]:
 
     Reads only ``completed`` / ``interrupted`` / ``session_id`` — never content.
 
-    Delegated **subagent** sessions (``platform == "subagent"``) map to ``None``:
-    a child's failure is handled by the parent, whose own turn is still running
-    and whose own ``on_session_end`` still pushes if it genuinely fails. A
-    session id already known to be a child (:func:`is_subagent_session`) is
-    filtered too — ``__init__._on_session_end`` treats a registered id as a
-    subagent when deciding whether to run the parent's teardown, so the mapper
-    must reach the same verdict or an event that omits ``platform`` would push a
-    child's error while the plugin simultaneously treats it as a child.
+    An internal fork maps to ``None`` (module docstring, fork section) on either
+    signal — ``platform`` here, the registry via :func:`_pushable_session_id`: a
+    child's failure is handled by the parent, whose own turn is still running and
+    whose own ``on_session_end`` still pushes if it genuinely fails. The fork
+    gates run AFTER the success/interrupt skip (unlike :func:`map_complete`,
+    where the platform gate is first): every fork end would otherwise log a
+    "suppressed error" line for an event that was never going to push anyway.
+    Both orders return ``None`` for the same events.
     """
-    if _is_subagent_platform(kwargs):
-        return None
     completed = bool(kwargs.get("completed"))
     interrupted = bool(kwargs.get("interrupted"))
     if completed or interrupted:
         return None
-    session_id = _hook_session_id(kwargs)
-    if not session_id:
+    if _is_internal_platform(kwargs):
+        _log_fork_suppression(TYPE_ERROR, _hook_session_id(kwargs), "platform")
         return None
-    if is_subagent_session(session_id):
+    session_id = _pushable_session_id(TYPE_ERROR, kwargs)
+    if session_id is None:
         return None
     return make_payload(TYPE_ERROR, session_id)
 
@@ -467,11 +641,16 @@ def map_session_end(**kwargs: Any) -> Optional[Dict[str, str]]:
 class TriggerDispatcher:
     """Owns the push sink and turns surfaced events into payloads.
 
-    Wires the ``pre_approval_request`` / ``post_llm_call`` / ``on_session_end``
-    hook callbacks. Each mapped payload is handed to the injectable ``sink``; the
-    default no-op makes the dispatcher safe to attach before the pipeline is
-    wired. The dispatcher never raises into the host — a sink failure is logged
-    and swallowed so it can never disrupt a turn.
+    Wires the ``pre_approval_request`` / ``pre_tool_call`` / ``post_llm_call`` /
+    ``on_session_end`` hook callbacks (``pre_llm_call`` is handled in
+    ``__init__``, which owns the policy). Each mapped payload is handed to the
+    injectable ``sink``; the default no-op makes the dispatcher safe to attach
+    before the pipeline is wired. The dispatcher never raises into the host — a
+    sink failure is logged and swallowed so it can never disrupt a turn.
+
+    Beyond mapping it owns two pieces of correlation state: the current-turn
+    tracker write on ``pre_tool_call`` (skipped for a known internal fork) and
+    the internal-session registry's record/prune bookkeeping.
     """
 
     def __init__(self, sink: Optional[PushSink] = None) -> None:
@@ -514,13 +693,18 @@ class TriggerDispatcher:
         Also records the turn's real ``session_id`` for the current-turn tracker
         so a following ``pre_approval_request`` (which lacks a usable id) can
         correlate to the right chat. This runs for EVERY tool, not just clarify —
-        EXCEPT for a known subagent session: ``pre_tool_call`` has no
-        ``platform``, so a delegated child's tool calls would otherwise overwrite
-        the tracker with the child's id and mis-route the parent's approval push
-        to a chat with no approval card (hermes-mobile #64).
+        EXCEPT for a known internal-fork session, whose tool calls would
+        otherwise overwrite the tracker with the fork's id and mis-route the
+        parent's approval push (hermes-mobile #64). The guard is
+        defence-in-depth, not the live mechanism (module docstring, Threading);
+        it IS load-bearing for a host that runs a fork inline.
+
+        The session id is resolved with :func:`_hook_session_id`, the same helper
+        :func:`map_clarify` uses, so the guard and the mapping can never disagree
+        about which id this event belongs to.
         """
-        session_id = str(kwargs.get("session_id") or "")
-        if not is_subagent_session(session_id):
+        session_id = _hook_session_id(kwargs)
+        if not is_internal_session(session_id):
             record_turn_session(session_id)
         self._emit_payload(map_clarify(**kwargs))
         return None
@@ -533,13 +717,13 @@ class TriggerDispatcher:
         Maps a successful turn to a generic ``complete`` payload and feeds the
         sink. Reads only ``session_id`` — never the message content kwargs.
 
-        A delegated **subagent** turn produces no payload (see
-        :func:`map_complete`); its session id is recorded in the subagent
-        registry first, so even a child whose ``pre_llm_call`` we missed still
-        self-identifies in time to keep the approval turn-tracker clean.
+        An internal fork's turn produces no payload (see :func:`map_complete`);
+        its session id is filed in the registry first, so even a fork whose
+        ``pre_llm_call`` we missed still self-identifies in time to keep the
+        approval turn-tracker clean.
         """
-        if _is_subagent_platform(kwargs):
-            record_subagent_session(_hook_session_id(kwargs))
+        if _is_internal_platform(kwargs):
+            record_internal_session(_hook_session_id(kwargs))
         self._emit_payload(map_complete(**kwargs))
         return None
 
@@ -552,19 +736,23 @@ class TriggerDispatcher:
         (success / interrupt produce nothing). The plugin separately clears the
         policy's turn-start anchor here (see ``__init__``).
 
-        A delegated **subagent** session produces no payload (see
-        :func:`map_session_end`) and is pruned from the subagent registry
-        afterwards — the child is over, so the set stays bounded by the children
-        actually running. A child is recognised by EITHER signal: its
-        ``platform`` kwarg or an id already in the registry (an end that omits
-        ``platform`` must still prune, or the entry would leak for the life of
-        the process and keep suppressing a *reused* id forever).
+        An internal fork's session produces no payload (see
+        :func:`map_session_end`) and is pruned from the registry afterwards — the
+        fork is over. A fork is recognised by EITHER signal: its ``platform``
+        kwarg or an id already registered (an end that omits ``platform`` must
+        still prune, or the entry lingers until the FIFO cap evicts it).
+
+        The prune runs in a ``finally`` rather than after the dispatch. Today
+        that is belt-and-braces — :func:`map_session_end` returns ``None`` for
+        exactly the events whose id is pending a prune, so the sink is never
+        reached on that path — but ``_emit_payload`` swallows only ``Exception``,
+        and the pairing must not silently depend on that coincidence.
         """
         session_id = _hook_session_id(kwargs)
-        is_subagent = _is_subagent_platform(kwargs) or is_subagent_session(session_id)
-        if is_subagent:
-            record_subagent_session(session_id)
-        self._emit_payload(map_session_end(**kwargs))
-        if is_subagent:
-            discard_subagent_session(session_id)
+        is_internal = _is_internal_platform(kwargs) or is_internal_session(session_id)
+        try:
+            self._emit_payload(map_session_end(**kwargs))
+        finally:
+            if is_internal:
+                discard_internal_session(session_id)
         return None
