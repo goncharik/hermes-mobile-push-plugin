@@ -537,3 +537,128 @@ def test_old_agent_pre_llm_call_without_platform_unchanged(monkeypatch, tmp_path
     hermes_push._on_session_end(session_id="sd", completed=True, interrupted=False)
     assert "sd" not in policy._turn_starts
     assert current_turn_session() == ""
+
+
+def test_old_agent_clarify_and_approval_path_unchanged(monkeypatch, tmp_path):
+    """The other two triggers on the old-agent path (no ``platform``) too.
+
+    Complements the complete/error coverage above: a clarify still pushes and
+    still suppresses the trailing complete, and an approval still correlates via
+    the turn tracker rather than the ``session_key`` fallback.
+    """
+    dispatcher, sink, _policy, now = _wire_clarify_suppression(monkeypatch, tmp_path)
+
+    hermes_push._on_pre_llm_call(session_id="sd")
+    dispatcher.on_pre_approval_request(surface="gateway", session_key="Kx", command="rm")
+    dispatcher.on_pre_tool_call(tool_name="clarify", args={"q": "x"}, session_id="sd")
+    now["t"] = 15.0
+    dispatcher.on_post_llm_call(session_id="sd")
+
+    assert _types(sink) == ["approval", "clarify"]  # complete suppressed by clarify
+    assert _sids(sink) == ["sd", "sd"]  # approval used the tracker, not "Kx"
+
+
+def test_subagent_end_without_platform_kwarg_still_spares_the_parent(monkeypatch, tmp_path):
+    """The registry half of ``_on_session_end``'s subagent test (``or`` branch).
+
+    A child whose END omits ``platform`` is still recognised from the registry
+    (armed by its ``pre_llm_call``): no push, no parent teardown, entry pruned.
+    """
+    from hermes_push.triggers import current_turn_session, is_subagent_session
+
+    dispatcher, sink, policy, _now = _wire_clarify_suppression(monkeypatch, tmp_path)
+
+    hermes_push._on_pre_llm_call(session_id="parent")
+    hermes_push._on_pre_llm_call(session_id="child-1", platform="subagent")
+    hermes_push._on_session_end(session_id="child-1", completed=False, interrupted=False)
+
+    assert sink.sent == []  # no error push for the child
+    assert current_turn_session() == "parent"  # parent tracker intact
+    assert "parent" in policy._turn_starts  # parent anchor intact
+    assert is_subagent_session("child-1") is False  # registry pruned
+
+    # The parent's own approval still lands on the parent chat.
+    dispatcher.on_pre_approval_request(surface="gateway", session_key="Kx", command="rm")
+    assert _sids(sink) == ["parent"]
+
+
+def test_subagent_pushes_never_reach_the_real_gateway_sender(monkeypatch, tmp_path):
+    """End to end through the REAL GatewaySender: only the parent hits the wire.
+
+    ``_CountingSink`` above proves ``sender.send`` is never *called*; this drives
+    the actual sender + HTTP client (drained via ``shutdown(wait=True)``) so the
+    assertion is about gateway requests, not a stand-in. Non-vacuous by
+    construction: the parent's own complete DOES appear in the same recording.
+    """
+    http = _RecordingHttp()
+    store = TokenStore(base_dir=tmp_path)
+    store.upsert(device_token="dt", apns_env="production", app_version="1")
+
+    fake_now = {"t": 0.0}
+    policy = SuppressionPolicy(
+        client_present=lambda _sid: False,
+        device_count=lambda: len(store.list_all()),
+        clock=lambda: fake_now["t"],
+    )
+    sender = GatewaySender(store=store, http_client=http, max_attempts=1, backoff_base_s=0.0)
+    monkeypatch.setattr(hermes_push, "_store", store)
+    monkeypatch.setattr(hermes_push, "_policy", policy)
+    monkeypatch.setattr(hermes_push, "_sender", sender)
+    dispatcher = TriggerDispatcher()
+    dispatcher.set_sink(hermes_push._pipeline)
+
+    # Parent turn starts, delegates a long-running child that completes AND fails.
+    hermes_push._on_pre_llm_call(session_id="parent")
+    hermes_push._on_pre_llm_call(session_id="child-1", platform="subagent")
+    dispatcher.on_pre_tool_call(tool_name="shell", args={"command": "x"}, session_id="child-1")
+    fake_now["t"] = 30.0
+    dispatcher.on_post_llm_call(session_id="child-1", platform="subagent")
+    hermes_push._on_session_end(
+        session_id="child-1", completed=False, interrupted=False, platform="subagent"
+    )
+    # Then the parent's own turn ends, well past the duration gate.
+    fake_now["t"] = 45.0
+    dispatcher.on_post_llm_call(session_id="parent", platform="gateway")
+
+    sender.shutdown(wait=True)  # drain the fire-and-forget executor
+
+    pushes = [b for b in http.bodies]
+    assert [b["type"] for b in pushes] == ["complete"]
+    assert [b["session_id"] for b in pushes] == ["parent"]
+
+
+def test_turn_tracker_never_holds_a_child_id_at_any_point(monkeypatch, tmp_path):
+    """Criterion: the approval turn-tracker never holds a subagent session id.
+
+    Walks the realistic hook order for a parent that delegates two children (one
+    of them nested inside the other's lifetime) and asserts the invariant after
+    EVERY hook, not just at the end — an approval can fire at any of these
+    moments and must land on the parent chat.
+    """
+    from hermes_push.triggers import current_turn_session
+
+    dispatcher, _sink, _policy, now = _wire_clarify_suppression(monkeypatch, tmp_path)
+    children = {"child-1", "child-2"}
+
+    def step(fn, *args, **kwargs):
+        fn(*args, **kwargs)
+        assert current_turn_session() not in children, f"tracker leaked after {fn.__name__}"
+
+    step(hermes_push._on_pre_llm_call, session_id="parent")
+    step(dispatcher.on_pre_tool_call, tool_name="delegate_task", args={}, session_id="parent")
+
+    step(hermes_push._on_pre_llm_call, session_id="child-1", platform="subagent")
+    step(dispatcher.on_pre_tool_call, tool_name="shell", args={}, session_id="child-1")
+    step(hermes_push._on_pre_llm_call, session_id="child-2", platform="subagent")
+    step(dispatcher.on_pre_tool_call, tool_name="read_file", args={}, session_id="child-2")
+    step(dispatcher.on_pre_tool_call, tool_name="clarify", args={"q": "x"}, session_id="child-1")
+    now["t"] = 30.0
+    step(dispatcher.on_post_llm_call, session_id="child-2", platform="subagent")
+    step(hermes_push._on_session_end,
+         session_id="child-2", completed=True, interrupted=False, platform="subagent")
+    step(dispatcher.on_post_llm_call, session_id="child-1", platform="subagent")
+    step(hermes_push._on_session_end,
+         session_id="child-1", completed=False, interrupted=False, platform="subagent")
+
+    # After all of that the parent is still the correlation target.
+    assert current_turn_session() == "parent"

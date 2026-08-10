@@ -593,6 +593,61 @@ def test_subagent_dispatcher_flow_emits_no_pushes() -> None:
     assert collected == []
 
 
+def test_registered_child_is_filtered_even_without_a_platform_kwarg() -> None:
+    """An id the plugin ALREADY identified as a child pushes nothing (task-3 gap).
+
+    ``__init__._on_session_end`` treats a registered id as a subagent when it
+    decides to skip the parent's teardown, so the mappers must reach the same
+    verdict. Before this guard, a terminal hook that omitted ``platform`` pushed
+    a child's ``complete`` / ``error`` while the plugin simultaneously classified
+    that very event as a child's — and leaked the registry entry.
+    """
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_subagent_session("child-1")
+
+    assert map_complete(session_id="child-1") is None
+    assert map_session_end(session_id="child-1", completed=False, interrupted=False) is None
+
+    d.on_post_llm_call(session_id="child-1")  # no platform kwarg
+    assert collected == []
+
+    d.on_session_end(session_id="child-1", completed=False, interrupted=False)
+    assert collected == []
+    # Pruned on EITHER signal, so the entry can't leak for the process lifetime.
+    assert is_subagent_session("child-1") is False
+
+
+def test_parent_clarify_still_maps_while_a_child_is_registered() -> None:
+    """The registry must only ever suppress the ids actually in it."""
+    collected: List[Dict[str, str]] = []
+    d = TriggerDispatcher(sink=collected.append)
+
+    record_subagent_session("child-1")
+
+    payload = map_clarify(tool_name="clarify", session_id="PARENT")
+    assert payload is not None
+    _assert_generic_payload(payload, ptype=TYPE_CLARIFY, sid="PARENT")
+
+    d.on_pre_tool_call(tool_name="clarify", args={"q": "x"}, session_id="PARENT")
+    assert [p["session_id"] for p in collected] == ["PARENT"]
+    assert current_turn_session() == "PARENT"  # tracker still records the parent
+
+
+def test_parent_complete_and_error_still_map_while_a_child_is_registered() -> None:
+    """A live child in the registry must not gate the parent's own pushes."""
+    record_subagent_session("child-1")
+
+    complete = map_complete(session_id="PARENT", platform="gateway")
+    assert complete is not None
+    _assert_generic_payload(complete, ptype=TYPE_COMPLETE, sid="PARENT")
+
+    error = map_session_end(session_id="PARENT", completed=False, interrupted=False)
+    assert error is not None
+    _assert_generic_payload(error, ptype=TYPE_ERROR, sid="PARENT")
+
+
 # ---------------------------------------------------------------------------
 # register() binds the approval hook to the shared dispatcher
 # ---------------------------------------------------------------------------

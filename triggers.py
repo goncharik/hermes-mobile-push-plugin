@@ -70,6 +70,11 @@ So this module filters at the mapping layer:
   :func:`discard_subagent_session`), populated from the hooks that DO carry
   ``platform``, lets the dispatcher skip both the tracker write and the clarify
   mapping for those sessions.
+* All four mappers therefore agree on what a child is: ``map_complete`` and
+  ``map_session_end`` consult the registry as well as ``platform``, so an id the
+  plugin has already identified as a child cannot push a ``complete`` / ``error``
+  through a later event that happens to omit ``platform`` — the same verdict
+  ``__init__._on_session_end`` uses to skip the parent's teardown.
 * Approval pushes for subagent commands are deliberately KEPT — they block and
   need the user — and with the tracker guard they carry the parent chat's id,
   where the approval card actually appears.
@@ -377,12 +382,17 @@ def map_complete(**kwargs: Any) -> Optional[Dict[str, str]]:
     Delegated **subagent** turns (``platform == "subagent"``) map to ``None``:
     the parent turn the user is waiting on is still running, so a child's
     completion is noise (hermes-mobile #64). Checked first — it is the cheapest
-    gate and keeps the payload away from the policy entirely.
+    gate and keeps the payload away from the policy entirely. A session id
+    already known to be a child (:func:`is_subagent_session`) is filtered too,
+    so an event that omits ``platform`` cannot slip a child's "Turn complete"
+    past a registry that has already identified it.
     """
     if _is_subagent_platform(kwargs):
         return None
     session_id = _hook_session_id(kwargs)
     if not session_id:
+        return None
+    if is_subagent_session(session_id):
         return None
     return make_payload(TYPE_COMPLETE, session_id)
 
@@ -428,7 +438,12 @@ def map_session_end(**kwargs: Any) -> Optional[Dict[str, str]]:
 
     Delegated **subagent** sessions (``platform == "subagent"``) map to ``None``:
     a child's failure is handled by the parent, whose own turn is still running
-    and whose own ``on_session_end`` still pushes if it genuinely fails.
+    and whose own ``on_session_end`` still pushes if it genuinely fails. A
+    session id already known to be a child (:func:`is_subagent_session`) is
+    filtered too — ``__init__._on_session_end`` treats a registered id as a
+    subagent when deciding whether to run the parent's teardown, so the mapper
+    must reach the same verdict or an event that omits ``platform`` would push a
+    child's error while the plugin simultaneously treats it as a child.
     """
     if _is_subagent_platform(kwargs):
         return None
@@ -438,6 +453,8 @@ def map_session_end(**kwargs: Any) -> Optional[Dict[str, str]]:
         return None
     session_id = _hook_session_id(kwargs)
     if not session_id:
+        return None
+    if is_subagent_session(session_id):
         return None
     return make_payload(TYPE_ERROR, session_id)
 
@@ -538,10 +555,13 @@ class TriggerDispatcher:
         A delegated **subagent** session produces no payload (see
         :func:`map_session_end`) and is pruned from the subagent registry
         afterwards — the child is over, so the set stays bounded by the children
-        actually running.
+        actually running. A child is recognised by EITHER signal: its
+        ``platform`` kwarg or an id already in the registry (an end that omits
+        ``platform`` must still prune, or the entry would leak for the life of
+        the process and keep suppressing a *reused* id forever).
         """
-        is_subagent = _is_subagent_platform(kwargs)
         session_id = _hook_session_id(kwargs)
+        is_subagent = _is_subagent_platform(kwargs) or is_subagent_session(session_id)
         if is_subagent:
             record_subagent_session(session_id)
         self._emit_payload(map_session_end(**kwargs))
