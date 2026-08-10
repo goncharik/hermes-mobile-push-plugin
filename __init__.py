@@ -31,6 +31,26 @@ Triggers (all via REAL plugin hooks — see hermes-agent ``VALID_HOOKS`` in
   elapsed time. Cleared at ``on_session_end``. (If a turn somehow has no
   recorded start, the policy fails OPEN and notifies.)
 
+Subagents (delegated tasks) never push
+-------------------------------------------------------------------------------
+``delegate_task`` runs each subagent as its own ``AIAgent`` with
+``platform="subagent"`` and its own ``session_id``, firing this same hook set
+while the parent turn the user is waiting on is still running (hermes-mobile
+#64). ``post_llm_call`` / ``on_session_end`` carry ``platform``, so
+``triggers.py`` maps them to no payload. ``pre_llm_call`` and ``pre_tool_call``
+would still corrupt the *correlation* state, so:
+
+* ``pre_llm_call`` for a subagent files the child's id in the subagent registry
+  and returns — no policy turn-start anchor, no turn-tracker write. This is the
+  earliest hook that identifies a child, so the registry is warm before the
+  child's first ``pre_tool_call`` (which carries no ``platform`` of its own).
+* ``on_session_end`` for a subagent skips the parent's teardown (anchor clear +
+  turn-tracker clear) — the child ends mid-parent-turn, and wiping the tracker
+  there would push the next approval through the ``session_key`` fallback.
+
+Approval pushes for subagent commands are deliberately KEPT: they block and need
+the user, and they carry the parent chat's id, where the card appears.
+
 Pipeline (wired in :func:`register`)
 ------------------------------------
     trigger hook
@@ -61,6 +81,9 @@ from .triggers import (
     TYPE_COMPLETE,
     TriggerDispatcher,
     clear_turn_session,
+    is_subagent_platform,
+    is_subagent_session,
+    record_subagent_session,
     record_turn_session,
 )
 
@@ -70,15 +93,22 @@ logger = logging.getLogger(__name__)
 # ``VALID_HOOKS`` (hermes_cli/plugins.py).
 #
 # * pre_approval_request — approval needed. Observer hook; honors ``surface``
-#                          (gateway → push, cli → skip).
+#                          (gateway → push, cli → skip). No ``platform``; kept
+#                          for subagents too (correlated to the parent chat).
 # * pre_tool_call        — EVERY tool call. Observer hook; we filter to the
 #                          clarify tool → ``clarify`` and always return None
-#                          (never block).
+#                          (never block). No ``platform`` — a subagent is
+#                          recognised via the subagent-session registry.
 # * pre_llm_call         — turn START. Observer hook; we record the policy's
 #                          turn-start anchor and inject NO context (return None).
-# * post_llm_call        — turn COMPLETE (success). Observer hook → ``complete``.
+#                          ``platform == "subagent"`` → register the child id and
+#                          return (no anchor, no turn-tracker write).
+# * post_llm_call        — turn COMPLETE (success). Observer hook → ``complete``;
+#                          ``platform == "subagent"`` → no push.
 # * on_session_end       — turn ENDED. Observer hook → ``error`` on genuine
-#                          failure; always clears the turn-start anchor.
+#                          failure; clears the turn-start anchor. A subagent's
+#                          end pushes nothing and skips that teardown (the parent
+#                          turn is still running).
 _TRIGGER_HOOKS = (
     "pre_approval_request",
     "pre_tool_call",
@@ -121,8 +151,23 @@ def _on_pre_llm_call(**kwargs: Any) -> None:
     Also records the turn's real ``session_id`` for the current-turn tracker so a
     following ``pre_approval_request`` (which carries no usable id) can correlate
     to the right chat.
+
+    A delegated **subagent** turn (``platform == "subagent"``) takes NEITHER
+    branch (hermes-mobile #64): its id is filed in the subagent registry — this
+    is the earliest hook that identifies a child, so the registry is warm before
+    the child's first ``pre_tool_call`` — and we return immediately. A child must
+    never own a policy turn-start anchor (it produces no push at all) and must
+    never overwrite the parent's turn tracker (that would mis-route the parent's
+    approval push to a chat with no approval card).
     """
     sid = kwargs.get("session_id") or kwargs.get("session_key")
+    if is_subagent_platform(**kwargs):
+        if sid:
+            try:
+                record_subagent_session(str(sid))
+            except Exception as exc:  # pragma: no cover — never reach the host
+                logger.debug("hermes-push: record_subagent_session failed: %s", exc)
+        return None
     if sid:
         try:
             record_turn_session(str(sid))
@@ -145,19 +190,32 @@ def _on_session_end(**kwargs: Any) -> None:
     False``) lives in ``TriggerDispatcher.on_session_end`` / ``map_session_end``.
     We always clear the per-session turn-start anchor afterwards. Best-effort +
     no-op-safe.
+
+    A delegated **subagent** session ends in the MIDDLE of the parent turn
+    (hermes-mobile #64), so its end must not run the parent's teardown: clearing
+    the current-turn tracker there would strand the rest of the parent turn
+    without a session id and send the next approval push through the
+    ``session_key`` fallback the tracker exists to avoid. The dispatcher still
+    runs (it maps to no push and prunes the registry entry); only the
+    anchor/tracker cleanup is skipped. Subagent-ness is read BEFORE dispatch,
+    since the dispatcher discards the registry entry on its way out.
     """
+    sid = kwargs.get("session_id") or kwargs.get("session_key")
+    is_subagent = is_subagent_platform(**kwargs) or is_subagent_session(str(sid or ""))
+
     try:
         dispatcher.on_session_end(**kwargs)
     except Exception as exc:  # pragma: no cover — dispatcher already swallows
         logger.debug("hermes-push: on_session_end dispatch failed: %s", exc)
 
-    if _policy is not None:
-        sid = kwargs.get("session_id") or kwargs.get("session_key")
-        if sid:
-            try:
-                _policy.clear_turn_start(str(sid))
-            except Exception as exc:  # pragma: no cover — never reach the host
-                logger.debug("hermes-push: clear_turn_start failed: %s", exc)
+    if is_subagent:
+        return None
+
+    if _policy is not None and sid:
+        try:
+            _policy.clear_turn_start(str(sid))
+        except Exception as exc:  # pragma: no cover — never reach the host
+            logger.debug("hermes-push: clear_turn_start failed: %s", exc)
 
     # Hygiene: clear the current-turn tracker so a stale id can't leak across
     # turns. Overwriting it each turn via pre_llm_call is the primary mechanism.
