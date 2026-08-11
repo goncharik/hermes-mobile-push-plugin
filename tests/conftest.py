@@ -39,14 +39,17 @@ if _PKG not in sys.modules:
 
 @pytest.fixture(autouse=True)
 def _reset_turn_session_tracker():
-    """Clear the module-level current-turn session tracker around every test.
+    """Clear the process-global trigger state around every test.
 
-    The tracker (contextvar + thread-local) is process-global, so a value
-    recorded by one test's ``pre_llm_call`` / ``pre_tool_call`` must not leak into
-    another test's approval-mapping assertions.
+    The current-turn tracker (contextvar + thread-local) and the internal-session
+    registry are both module-level, so a value recorded by one test's
+    ``pre_llm_call`` / ``pre_tool_call`` must not leak into another test's
+    approval-mapping or fork-filtering assertions.
     """
     from hermes_push import triggers
 
     triggers.clear_turn_session()
+    triggers.clear_internal_sessions()
     yield
     triggers.clear_turn_session()
+    triggers.clear_internal_sessions()

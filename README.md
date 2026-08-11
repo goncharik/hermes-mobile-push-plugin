@@ -30,6 +30,77 @@ The turn-complete **duration gate** is anchored by the `pre_llm_call` hook
 each other and with the approval hook's `session_key` and `pre_tool_call`'s
 `session_id`.
 
+### Internal agent forks (delegated subagents, the curator) never push
+
+`delegate_task` runs each subagent as its own `AIAgent` with
+`platform="subagent"` and its **own** `session_id`, firing this same hook set
+while the parent turn the user is actually waiting on is still running. Left
+alone that means a "Turn complete" push every time a delegated task finishes
+(hermes-mobile #64) — the parent's client-present gate can't suppress it (no
+client is bound to the child session) and the >10s duration gate passes because
+delegated tasks are long. `agent/curator.py` forks the same way with
+`platform="curator"`, and *its* session has no list row in the app at all, so
+tapping that push would strand the user in a spurious empty chat. Both are
+filtered:
+
+| Hook | Carries `platform`? | Behaviour for an internal fork |
+|---|---|---|
+| `pre_llm_call` | yes | Fork id filed in the internal-session registry, then return — no turn-start anchor, no turn-tracker write. |
+| `post_llm_call` | yes | Maps to **no** `complete` push. |
+| `on_session_end` | yes | Maps to **no** `error` push (a child failure is the parent's to handle); prunes the registry entry; skips the parent's anchor/tracker teardown. |
+| `pre_tool_call` | **no** | Recognized via the registry: skips the turn-tracker write and the clarify mapping. |
+| `pre_approval_request` | **no** | **Never filtered** — an approval blocks and needs the user. See the correlation caveat below. |
+
+Because `pre_tool_call` carries no `platform` of its own, the plugin keeps a
+small lock-guarded, FIFO-capped registry of session ids it has already identified
+as a fork (`pre_llm_call` / `post_llm_call` file entries, that fork's
+`on_session_end` prunes them). All three *pushing* mappers filter on **either**
+signal, so an event that omits `platform` cannot slip a fork's push through;
+`map_approval` is the deliberate exception and never filters. Every drop is
+logged at DEBUG with the session id. The full contract — why the cap is hard,
+which mapper sees which signal, and the rule that the mappers' verdict and
+`__init__._on_session_end`'s must change together — lives in `triggers.py`'s
+module docstring; don't restate it here.
+
+**Approval correlation caveat.** A delegated child's whole `run_conversation`
+runs on its own `DaemonThreadPoolExecutor` worker thread, and the turn tracker is
+per-thread (ContextVar + `threading.local`). So an approval raised *inside* a
+child **never reads the parent chat's id**; it resolves through `session_id` /
+`session_key`. Against today's agent the tracker it reads is simply empty (each
+child gets a fresh one-worker executor); the plugin does not control the agent's
+threading, so the documented guarantee is the weaker "empty, or another fork's
+id — never the parent's" (a recycled worker could carry a stale *sibling*'s id;
+that shape is characterised by a test, not observed upstream).
+Either way it is a session the app has no row for, so the user-visible outcome is
+the same. (In practice such an approval is answered by the non-interactive
+callback installed into the worker thread and fires with `surface="cli"`, which
+the plugin skips anyway.) The same threading fact makes the `pre_tool_call` guard
+and the `on_session_end` teardown skip defence-in-depth rather than the live
+mechanism — see `triggers.py`'s Threading note.
+
+**Not covered — a second root cause.** `agent/background_review.py` forks a
+review agent that *inherits* the parent's `platform` **and** pins its
+`session_id` to the parent's, then runs a full `run_conversation` on a daemon
+thread every few turns. At the hook boundary it is indistinguishable from a real
+turn, so no platform/session filter can suppress it: it still produces an extra
+"Turn complete" push for the user's own session ~30s–2min after the real one, and
+its hooks reset/clear the parent's duration anchor. Fixing that needs an upstream
+hermes-agent signal — but **not** merely a distinct `platform`: see the widening
+rule below.
+
+**Widening the deny-list — precondition.** A platform may be added to
+`INTERNAL_PLATFORMS` **only if that fork carries its own `session_id`, never the
+parent's** — otherwise the fork registers the *parent* and silences the user's
+own pushes. That is why the upstream ask for `background_review` is a fork signal
+the registry never consumes (a `fork=True` / `is_fork` hook kwarg, or its own
+`session_id`) and not a distinct `platform` alone. The reasoning, and which test
+goes red if you get it wrong, is on `INTERNAL_PLATFORMS` in `triggers.py` — read
+it before editing that constant.
+
+**Backward compatible:** only the exact values `"subagent"` and `"curator"` are
+filtered. An event with no `platform` kwarg (older agents) or any other platform
+value behaves byte-identically to before — fail open, notify.
+
 > **Privacy:** the hooks pass message content (`user_message`,
 > `assistant_response`, `conversation_history`) and tool args (the clarify
 > `question` / `choices`) — the plugin reads ONLY `session_id` from them. No
@@ -115,6 +186,20 @@ The routes mount under `/api/plugins/hermes-push/` (`/register`, `/unregister`,
 
 Like all non-bundled plugins it is opt-in via `plugins.enabled` in Hermes config.
 
+### Update
+
+```bash
+git -C ~/.hermes/plugins/hermes-push pull
+# restart the agent
+```
+
+Directory plugins are loaded from disk, so a pull + restart is the whole upgrade
+(pip is not involved).
+
+- **0.2.0** — internal agent forks (delegated subagents, the curator) no longer
+  push. 0.1.0 fires a "Turn complete" for every finished subagent while the
+  parent turn is still running (hermes-mobile #64). No config change needed.
+
 ## Layout
 
 The repo root **is** the `hermes_push` package (flat layout) so the agent's
@@ -158,7 +243,9 @@ trigger→payload mappers (the `pre_approval_request` / `pre_tool_call` /
 capability, HTTP-410 prune). Plus a `POST /api/plugins/hermes-push/test` route that fans a
 sample push through the real pipeline (backs the iOS Settings "Send test
 notification"). All four triggers — approval / turn-complete / error / clarify —
-are supported.
+are supported, with internal agent forks (delegated subagents, the curator)
+filtered out (see
+[Internal agent forks](#internal-agent-forks-delegated-subagents-the-curator-never-push)).
 
 ## Configuration
 
